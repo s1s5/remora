@@ -1,0 +1,20 @@
+[discord]
+token = "YOUR_DISCORD_BOT_TOKEN"
+
+[[project]]
+channel = "1234567890"
+name = "project-a"
+ssh_host = "vps.example.com"
+ssh_user = "root"
+ssh_key = "~/.ssh/id_ed25519"
+workdir = "/home/user/project-a"
+agent = "codex"
+
+[[project]]
+channel = "9876543210"
+name = "project-b"
+ssh_host = "vps.example.com"
+ssh_user = "root"
+ssh_key = "~/.ssh/id_ed25519"
+workdir = "/home/user/project-b"
+agent = "claude"
