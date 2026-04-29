@@ -1,217 +1,245 @@
-# Remora — 開発計画 v2
+# Remora — Plan-Approve-Execute フロー設計 v3
 
-## コアコンセプト
-
-全体で最大3ワーカーのグローバルプールを持つジョブキュー型エージェントシステム。
+## 全体処理フロー
 
 ```
-                     ┌──────────────────────┐
-                     │    Worker Pool        │
-                     │  (最大3 並列, 全体)   │
-                     │   ┌─ Worker 1 ──┐     │
-                     │   │ project-a   │     │
-                     │   │ codex       │     │
-                     │   └─────────────┘     │
-                     │   ┌─ Worker 2 ──┐     │
-                     │   │ project-b   │     │
-                     │   │ claude      │     │
-                     │   └─────────────┘     │
-                     │   ┌─ Worker 3 ──┐     │
-                     │   │ (空き)      │     │
-                     │   └─────────────┘     │
-                     └──────────────────────┘
-                               ↑
-Discord → 計画作成 → ジョブキュー (SQLite) ───┘
-          (すぐやる / 予約 / 後回し)
+ユーザー (Discord)
+     │
+     ▼
+┌─────────────────────────────────────────────────────────┐
+│                  1. プラン作成フェーズ                     │
+├─────────────────────────────────────────────────────────┤
+│                                                         │
+│  /plan "ログイン機能のリファクタリング"                    │
+│    │                                                    │
+│    ├─ 簡易モード（デフォルト）                             │
+│    │  ユーザーが直接プランを書く                          │
+│    │  Remoraは単にキューに登録するだけ                    │
+│    │                                                    │
+│    └─ 自動生成モード                                     │
+│       Codexに「このタスクの実行計画を書いて」と依頼         │
+│       応答を .remora/plans/<id>.md に保存                │
+│       Discordに計画を表示                                │
+│                                                         │
+└──────────────────────────┬──────────────────────────────┘
+                           │
+                           ▼
+┌─────────────────────────────────────────────────────────┐
+│                  2. レビューフェーズ                       │
+├─────────────────────────────────────────────────────────┤
+│                                                         │
+│  プラン状態: draft                                       │
+│                                                         │
+│  ユーザー操作:                                           │
+│    /view <job_id>  → プラン内容を表示                     │
+│    /edit <job_id>   → プランを修正（エディタで開く）       │
+│                                                         │
+│  承認アクション:                                         │
+│    メッセージに ✅ リアクション                             │
+│    または /approve <job_id>                               │
+│                                                         │
+└──────────────────────────┬──────────────────────────────┘
+                           │
+                           ▼
+┌─────────────────────────────────────────────────────────┐
+│                  3. 実行準備フェーズ                       │
+├─────────────────────────────────────────────────────────┤
+│                                                         │
+│  プラン状態: approved                                    │
+│                                                         │
+│  Remoraが実行タイミングを決定:                             │
+│    ┌─ 即時実行 (/enqueue) → キューに high 優先度         │
+│    ├─ 通常実行 (/plan)    → キューに normal 優先度       │
+│    └─ 予約実行 (/schedule) → キューに scheduled_at 設定  │
+│                                                         │
+│  プロジェクト設定の確認:                                   │
+│    - agent (codex / claude)                              │
+│    - main_branch (マージ先)                               │
+│    - workdir (作業ディレクトリ)                            │
+│                                                         │
+└──────────────────────────┬──────────────────────────────┘
+                           │
+                           ▼
+┌─────────────────────────────────────────────────────────┐
+│                  4. ワーカー実行フェーズ                    │
+├─────────────────────────────────────────────────────────┤
+│                                                         │
+│  グローバルワーカープール (最大3)                          │
+│                                                         │
+│  ┌─────────────────────────────────────────┐            │
+│  │ Worker 1: project-a (codex)            │            │
+│  │   tmux: remora-worker-1                 │            │
+│  │   状態: 実行中                            │            │
+│  └─────────────────────────────────────────┘            │
+│  ┌─────────────────────────────────────────┐            │
+│  │ Worker 2: project-b (claude)           │            │
+│  │   tmux: remora-worker-2                 │            │
+│  │   状態: 実行中                            │            │
+│  └─────────────────────────────────────────┘            │
+│  ┌─────────────────────────────────────────┐            │
+│  │ Worker 3: (空き)                        │            │
+│  └─────────────────────────────────────────┘            │
+│                                                         │
+│  各ワーカーの処理:                                        │
+│    1. SSH接続                                            │
+│    2. git worktree create -b feature/<plan-id> main      │
+│    3. worktree内でCodex起動                               │
+│    4. Codexにプラン内容を実行させる                         │
+│    5. 完了を監視 (tmux polling)                           │
+│    6. 自動コミット (従来のコマンド実行から進化)              │
+│    7. commit message: "feat: <plan-title>"               │
+│                                                         │
+└──────────────────────────┬──────────────────────────────┘
+                           │
+                           ▼
+┌─────────────────────────────────────────────────────────┐
+│                  5. マージフェーズ                         │
+├─────────────────────────────────────────────────────────┤
+│                                                         │
+│  全ワーカー完了後に自動実行:                               │
+│                                                         │
+│  1. git checkout main                                    │
+│  2. git merge --squash feature/<plan-id>                 │
+│  3. コンフリクトなし → マージ完了                         │
+│  4. コンフリクトあり → Discordに通知 → 手動解決待ち       │
+│  5. worktree削除                                         │
+│  6. ジョブ状態を completed に更新                          │
+│  7. Discordに完了通知                                     │
+│                                                         │
+└──────────────────────────┬──────────────────────────────┘
+                           │
+                           ▼
+┌─────────────────────────────────────────────────────────┐
+│                  6. 結果確認フェーズ                       │
+├─────────────────────────────────────────────────────────┤
+│                                                         │
+│  /result <job_id> で確認可能:                             │
+│    - 実行ログ                                            │
+│    - コミットハッシュ                                     │
+│    - 変更ファイル一覧                                     │
+│    - マージ結果                                           │
+│                                                         │
+│  /rollback <job_id> で直前のマージを取り消し（Phase 3）    │
+│                                                         │
+└─────────────────────────────────────────────────────────┘
 ```
 
-## ワークフロー
+## プランファイルの保存形式
+
+VPS上のプロジェクト内に保存:
 
 ```
-Step 1: /plan "ログイン機能のリファクタリング"
-        → プランを作成 (Codexを使わず、Remoraがテンプレートを提示 or ユーザーが直接書く)
-
-Step 2: プランを確認・編集
-        → "Worker 1: ミドルウェア分割, 優先度:高"
-        → "Worker 2: DBセッション化, 優先度:中"
-
-Step 3: /enqueue または /schedule "02:00"
-        → ジョブキューに追加
-
-Step 4: スケジューラまたは手動で Worker Pool が処理
-        → 全体で最大3ワーカーまで同時実行
-        → プロバイダーごとのレート制限を尊重
-        → 夜間はすべてのワーカーが稼働可能
+/home/user/project-a/
+└── .remora/
+    └── plans/
+        ├── <uuid>.md            # プラン本文
+        ├── <uuid>.result.json   # 実行結果
+        └── <uuid>.log           # 実行ログ
 ```
 
-## 新コンポーネント
+プランファイル例 (`<uuid>.md`):
 
-### 1. `worker_pool.rs` — グローバルワーカープール（★核心）
-- 全体で最大Nワーカー（デフォルト3、設定可能）
-- プロバイダー別の最大並列数制限（Claude=3, Codex=2, DeepSeek=1）
-- 時間帯による制限（夜間=制限緩和）
-- 各ワーカーは1つのエージェントプロセス（tmuxセッション）
+```markdown
+# プラン: ログイン機能のリファクタリング
 
-```rust
-struct WorkerPool {
-    max_workers: usize,           // 全体の上限 (デフォルト3)
-    workers: Vec<Worker>,         // アクティブなワーカー
-    provider_limits: HashMap<String, usize>, // プロバイダー別上限
-}
+作成: 2026-04-29 17:00
+ステータス: approved
+プロジェクト: project-a
+エージェント: codex
 
-struct Worker {
-    id: usize,
-    project: String,
-    agent: String,               // codex / claude / opencode
-    tmux_session: String,
-    job_id: Uuid,
-    started_at: DateTime<Utc>,
-}
+## 概要
+ログインモジュールの認証部分を分割し、セッション管理をDB化する。
+
+## 実行手順
+1. `app/auth/middleware.py` を `app/auth/jwt.py` と `app/auth/session.py` に分割
+2. SQLAlchemyモデルに Session テーブルを追加
+3. セッション管理をメモリ → DB に移行
+4. テスト作成: `pytest tests/test_auth.py --cov=app/auth`
 ```
 
-### 2. `job_queue.rs` — ジョブキュー
-- SQLiteベースの永続キュー
-- 優先度付き（high / normal / low）
-- 予約実行（指定時刻に起動）
-- 状態管理（pending / running / completed / failed）
+## コマンド一覧（完全版）
 
-```rust
-struct Job {
-    id: Uuid,
-    project: String,       // configのproject名
-    channel: String,       // DiscordチャンネルID
-    plan: String,          // 実行する内容
-    agent: String,         // codex / claude
-    priority: Priority,    // high / normal / low
-    status: JobStatus,
-    scheduled_at: Option<DateTime<Utc>>,  // 予約時刻
-    created_at: DateTime<Utc>,
-    worker_id: Option<usize>,
-}
-```
+| フェーズ | コマンド | 動作 |
+|---|---|---|
+| 作成 | `/plan <内容>` | プランを作成（簡易モード: 内容をそのまま保存、自動生成モード: Codexに計画を書かせる） |
+|  | `/plan-auto <内容>` | 強制的にCodexに計画を生成させる |
+| レビュー | `/view <job_id>` | プラン内容を表示 |
+|  | `/edit <job_id>` | プランファイルを編集（VPS上でエディタ起動） |
+|  | `/list-plans` | このプロジェクトの全プラン一覧（draft/approved/completed） |
+| 承認 | `/approve <job_id>` | プランを承認 → キューに追加 |
+|  | ✅ リアクション | メッセージの ✅ で承認（ショートカット） |
+| キュー | `/enqueue <内容>` | 承認なしで即時キュー投入（high優先度） |
+|  | `/queue` | キュー状態表示 |
+|  | `/workers` | アクティブワーカー表示 |
+|  | `/cancel <job_id>` | ジョブキャンセル |
+| 予約 | `/schedule <HH:MM> <内容>` | 指定時刻に実行予約 |
+| 結果 | `/result <job_id>` | 実行結果を表示 |
+|  | `/rollback <job_id>` | マージを取り消し |
 
-### 3. `scheduler.rs` — スケジューラ
-- 10秒ごとにキューをチェック
-- 予約時刻が来たジョブを起動
-- Worker Poolの空きを確認してデキュー
-- 各チャンネルに進捗通知
-
-### 4. `git.rs` — git操作
-- worktree作成 / コミット / squash merge
-- 各ジョブは独立したworktreeで作業
-
-## 設定ファイル拡張
-
-```toml
-[discord]
-token = "xxx"
-
-[worker_pool]
-max_workers = 3
-
-[worker_pool.provider_limits]
-codex = 2      # Codexは同時2つまで
-claude = 3     # Claudeは同時3つまで
-
-[worker_pool.time_restrictions]
-# 夜間（22:00〜07:00）は制限を緩和
-night_start = "22:00"
-night_end = "07:00"
-night_max_workers = 3
-
-[[project]]
-channel = "1234567890"
-name = "project-a"
-ssh_host = "vps.example.com"
-ssh_user = "root"
-ssh_key = "~/.ssh/id_ed25519"
-workdir = "/home/user/project-a"
-agent = "codex"
-main_branch = "main"
-
-[[project]]
-channel = "9876543210"
-name = "project-b"
-ssh_host = "vps.example.com"
-ssh_user = "root"
-ssh_key = "~/.ssh/id_ed25519"
-workdir = "/home/user/project-b"
-agent = "claude"
-main_branch = "main"
-```
-
-## スラッシュコマンド
-
-| コマンド | 動作 |
-|---|---|
-| `/plan <内容>` | プランファイルを作成。ジョブのたたき台 |
-| `/enqueue` | 現在のプランをキューに追加（すぐ実行） |
-| `/schedule <時刻>` | 予約実行（例: `/schedule 02:00`） |
-| `/priority <high/low>` | 優先度設定 |
-| `/queue` | キュー状態を表示 |
-| `/workers` | アクティブなワーカー一覧 |
-| `/cancel <job_id>` | ジョブキャンセル |
-| `/status` | プロジェクト状態表示 |
-
-## 想定される稼働イメージ
+## 状態遷移図
 
 ```
-日中 (09:00-18:00):
-  Worker Pool: 最大2 (節約)
-  project-a でコードレビュー中 (codex) — Worker 1
-  project-b でバグ修正中 (claude) — Worker 2
-  → 他のジョブはキュー待ち
-
-夜間 (22:00-07:00):
-  Worker Pool: 最大3 (フル稼働)
-  キューに貯まったジョブを一気に処理
-  朝起きたら完了している
-
-週末:
-  プロバイダーの制限を無視して頑張るモード
+                     ┌─────────┐
+                     │  draft  │ ← /plan で作成
+                     └────┬────┘
+                          │
+                    ┌─────┴──────┐
+                    │            │
+               /approve      /edit
+                    │            │
+                    ▼            ▼
+               ┌─────────┐  ┌─────────┐
+               │approved │  │  draft  │ (再編集後)
+               └────┬────┘  └─────────┘
+                    │
+              スケジューラが処理
+                    │
+                    ▼
+               ┌─────────┐
+               │ running │ ← ワーカーが実行中
+               └────┬────┘
+                    │
+              ┌─────┴──────┐
+              │            │
+          成功 │            │ 失敗
+              ▼            ▼
+        ┌───────────┐ ┌───────────┐
+        │ completed │ │  failed   │
+        │ (マージ済) │ │ (エラー表示)│
+        └───────────┘ └───────────┘
 ```
 
-## ファイル構成
+## 必要な実装
 
-```
-src/
-├── main.rs              # エントリポイント
-├── config.rs            # config.toml パース
-├── node/
-│   ├── mod.rs           # Node trait
-│   └── ssh.rs           # SSH実装
-├── agent/
-│   ├── mod.rs           # Agent trait
-│   ├── codex.rs         # Codex実装
-│   └── claude.rs        # Claude実装
-├── session.rs           # セッション管理
-├── worker_pool.rs       # ★ グローバルワーカープール
-├── job_queue.rs         # ★ ジョブキュー (SQLite)
-├── scheduler.rs         # ★ スケジューラ
-└── git.rs               # git操作
-```
+### src/plan.rs (新規)
+- プランファイルの作成、保存、読み込み
+- プランのステータス管理 (draft / approved / running / completed / failed)
+- `/view`, `/approve`, `/edit`, `/list-plans`, `/result` のハンドラ
+- ✅ リアクション検出（serenityのreactionイベント）
 
-## マイルストーン
+### src/scheduler.rs (拡張)
+- 承認済みプランを job_queue に自動投入
+- プランのステータスをジョブ実行に合わせて更新
 
-### Phase 1 (MVP) — ✅ 完了
-プロンプト送信 → 結果返却。SSH + tmux + Codex の動作確認。
+### src/main.rs (拡張)
+- 新しいスラッシュコマンドを追加
+- Reactionイベントハンドラを追加 (serenity: `reaction_add`)
 
-### Phase 2 — ジョブキュー + ワーカープール
-- [ ] Worker Pool 実装（グローバル最大3制限）
-- [ ] プロバイダー別制限
-- [ ] 時間帯による制限切り替え
-- [ ] SQLiteジョブキュー
-- [ ] スケジューラ（10秒ポーリング）
-- [ ] Slash commands: `/plan`, `/enqueue`, `/schedule`, `/queue`, `/workers`, `/cancel`
+## マイルストーン更新
 
-### Phase 3 — git連携
-- [ ] git worktree作成
-- [ ] 自動コミット
-- [ ] squash merge
-- [ ] コンフリクト時の通知
+### Phase 2 (完了)
+- ジョブキュー + ワーカープール + スケジューラ
 
-### Phase 4 — 堅牢化
-- [ ] エラーリトライ
+### Phase 3 (今回)
+- [ ] プランファイル管理 (plan.rs)
+- [ ] `/view`, `/approve`, `/edit`, `/list-plans`, `/result` コマンド
+- [ ] ✅ リアクション承認
+- [ ] git worktree + 自動コミット (git.rs)
+- [ ] squash merge + コンフリクト通知
+- [ ] Codexによる自動プラン生成 (`/plan-auto`)
+
+### Phase 4 (将来)
+- [ ] `/rollback`
 - [ ] SSH ControlMaster
-- [ ] ジョブのWeb UI
+- [ ] Web UI
 - [ ] 通知カスタマイズ

@@ -1,18 +1,21 @@
 mod agent;
 mod config;
+mod git;
 mod job_queue;
 mod node;
+mod plan;
 mod scheduler;
 mod session;
 mod worker_pool;
 
-use crate::agent::{claude::ClaudeAgent, codex::CodexAgent, Agent};
-use crate::config::RootConfig;
-use crate::job_queue::{JobQueue, Priority as JobPriority};
-use crate::node::{ssh::SshNode, Node};
-use crate::scheduler::Scheduler;
-use crate::session::Session;
-use crate::worker_pool::WorkerPool;
+use agent::{claude::ClaudeAgent, codex::CodexAgent, Agent};
+use config::RootConfig;
+use job_queue::JobQueue;
+use node::{ssh::SshNode, Node};
+use plan::{PlanManager, PlanMeta};
+use scheduler::Scheduler;
+use session::Session;
+use worker_pool::WorkerPool;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -22,12 +25,15 @@ use serenity::async_trait;
 use serenity::client::{Client, Context, EventHandler};
 use serenity::model::channel::Message;
 use serenity::model::gateway::Ready;
+use serenity::model::id::UserId;
+use serenity::model::prelude::Reaction;
 use serenity::prelude::TypeMapKey;
 
 struct RemoraData {
     config: RootConfig,
     sessions: Mutex<HashMap<String, Session>>,
     scheduler: Arc<Scheduler>,
+    plan_manager: Mutex<PlanManager>,
 }
 
 struct RemoraKey;
@@ -61,10 +67,116 @@ fn format_code_block(output: &str) -> String {
     }
 }
 
+/// Generate a branch name from a title and plan ID
+fn scheduler_branch_name(title: &str, short_id: &str) -> String {
+    let slug: String = title
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == ' ' || *c == '-')
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<&str>>()
+        .join("-");
+    format!("remora/{}-{}", slug, short_id)
+}
+
 #[async_trait]
 impl EventHandler for RemoraHandler {
     async fn ready(&self, _ctx: Context, _ready: Ready) {
         tracing::info!("Remora Discord bot ready");
+    }
+
+    async fn reaction_add(&self, ctx: Context, reaction: Reaction) {
+        // Extract current user ID immediately to avoid holding cache across await
+        let current_user_id = ctx.cache.current_user().id;
+        if reaction.user_id.map(|id| id == current_user_id).unwrap_or(false) {
+            return;
+        }
+        if !reaction.emoji.unicode_eq("✅") {
+            return;
+        }
+
+        // Extract plan ID from the reacted message
+        let (channel_id, maybe_plan_id) = {
+            let data = ctx.data.read().await;
+            let remora = data.get::<RemoraKey>().unwrap();
+            let msg = reaction.message(&ctx.http).await.ok();
+            match msg {
+                Some(m) => {
+                    let text = m.content;
+                    if let Some(start) = text.find("**ID**: `") {
+                        let rest = &text[start + 9..];
+                        if let Some(end) = rest.find('`') {
+                            let plan_id = rest[..end].to_string();
+                            (reaction.channel_id.to_string(), Some(plan_id))
+                        } else {
+                            (reaction.channel_id.to_string(), None)
+                        }
+                    } else {
+                        (reaction.channel_id.to_string(), None)
+                    }
+                }
+                None => return,
+            }
+        };
+
+        let plan_id = match maybe_plan_id {
+            Some(id) => id,
+            None => return,
+        };
+
+        // Approve plan (drop lock before async work)
+        let should_enqueue = {
+            let data = ctx.data.read().await;
+            let remora = data.get::<RemoraKey>().unwrap();
+            let mut pm = remora.plan_manager.lock().await;
+            pm.approve_plan(&plan_id).unwrap_or(false)
+        };
+
+        if !should_enqueue {
+            return;
+        }
+
+        // Enqueue job
+        let enqueue_result = {
+            let data = ctx.data.read().await;
+            let remora = data.get::<RemoraKey>().unwrap();
+
+            let meta = {
+                let mut pm = remora.plan_manager.lock().await;
+                pm.get_plan(&plan_id).cloned()
+            };
+
+            match meta {
+                Some(m) => {
+                    let result = remora.scheduler.enqueue(
+                        &m.project, &m.channel, &m.title,
+                        &m.agent, "normal", None,
+                    );
+                    (result, m)
+                }
+                None => return,
+            }
+        };
+
+        let (enqueue_result, meta) = enqueue_result;
+
+        match enqueue_result {
+            Ok(job) => {
+                let branch = scheduler_branch_name(&meta.title, &plan_id[..8]);
+                // Mark running (re-acquire lock)
+                {
+                    let data = ctx.data.read().await;
+                    let remora = data.get::<RemoraKey>().unwrap();
+                    let mut pm = remora.plan_manager.lock().await;
+                    pm.mark_running(&plan_id, &job.id, &branch).ok();
+                }
+                let _ = reaction.channel_id.say(&ctx.http,
+                    format!("✅ Plan `{}` approved and queued! Job ID: `{}`", plan_id, job.id)
+                ).await;
+            }
+            Err(_) => {}
+        }
     }
 
     async fn message(&self, ctx: Context, msg: Message) {
@@ -87,19 +199,24 @@ impl EventHandler for RemoraHandler {
         // --- Help ---
         if content == "/help" || content == "help" {
             let help = concat!(
-                "**Remora v0.2 — Commands**\n\n",
-                "**Basic:**\n",
-                "`/help` - This help\n",
-                "`/plan <task>` - Create plan & enqueue job\n",
-                "`/status` - Project status\n",
-                "`/new` - Reset session\n\n",
-                "**Queue:**\n",
-                "`/enqueue <task>` - Add job to queue (runs ASAP)\n",
+                "**Remora v0.3 — Commands**\n\n",
+                "**Planning:**\n",
+                "`/plan <task>` - Create a plan (draft)\n",
+                "`/plan-auto <task>` - Auto-generate plan with Codex\n",
+                "`/view <id>` - View plan details\n",
+                "`/approve <id>` - Approve plan → enqueue\n",
+                "`/list-plans` - List all plans for this project\n\n",
+                "**Queue & Workers:**\n",
+                "`/enqueue <task>` - Add job to queue (high priority)\n",
                 "`/schedule <HH:MM> <task>` - Schedule for later\n",
                 "`/queue` - List queued jobs\n",
                 "`/workers` - List active workers\n",
-                "`/cancel <id>` - Cancel a job\n\n",
-                "Global max 3 concurrent workers across all projects."
+                "`/cancel <id>` - Cancel a job\n",
+                "`/result <id>` - View job result\n\n",
+                "**Other:**\n",
+                "`/status` - Project status\n",
+                "`/new` - Reset session\n\n",
+                "Also: react with ✅ on a plan message to approve."
             );
             let _ = msg.channel_id.say(&ctx.http, help).await;
             return;
@@ -109,19 +226,19 @@ impl EventHandler for RemoraHandler {
         if content == "/status" {
             let workers = remora.scheduler.worker_pool.list_workers().await;
             let jobs = remora.scheduler.list_jobs().unwrap_or_default();
-            let pool_info = remora.scheduler.worker_pool_limits_info();
+            let pm = remora.plan_manager.lock().await;
+            let plan_count = pm.list_plans(&channel_id).len();
 
-            let mut status = format!(
-                "**Project**: {}\n**Node**: SSH ({}@{})\n**Agent**: {}\n**Pool limits**:\n{}\n**Queue**: {} jobs\n**Active workers**: {}/{}",
+            let status = format!(
+                "**Project**: {}\n**Node**: SSH ({}@{})\n**Agent**: {}\n**Pool**: {}/3 workers\n**Queue**: {} jobs\n**Plans**: {} total\n**Pool limits**: {}",
                 project.name,
                 project.ssh_user, project.ssh_host,
                 project.agent,
-                pool_info,
-                jobs.len(),
                 workers.len(),
-                remora.scheduler.worker_pool.max_workers(),
+                jobs.len(),
+                plan_count,
+                remora.scheduler.worker_pool.limits_info(),
             );
-
             let _ = msg.channel_id.say(&ctx.http, status).await;
             return;
         }
@@ -142,7 +259,7 @@ impl EventHandler for RemoraHandler {
             return;
         }
 
-        // --- /plan ---
+        // --- /plan <task> ---
         if content.starts_with("/plan ") {
             let task = content.trim_start_matches("/plan ").trim().to_string();
             if task.is_empty() {
@@ -150,19 +267,183 @@ impl EventHandler for RemoraHandler {
                 return;
             }
 
-            let result = remora.scheduler.enqueue(
-                &project.name, &channel_id, &task, &project.agent, "normal", None,
-            );
-            match result {
-                Ok(job) => {
+            let mut pm = remora.plan_manager.lock().await;
+            match pm.create_plan(&project.name, &channel_id, &task, &project.agent) {
+                Ok(meta) => {
                     let _ = msg.channel_id.say(&ctx.http, format!(
-                        "📋 Plan queued.\n**ID**: `{}`\n**Project**: {}\n**Agent**: {}\n\n`/queue` to see queue.", 
-                        job.id, project.name, project.agent
+                        "📋 Plan created (draft).\n**ID**: `{}`\n**Title**: {}\n**Status**: draft\n\nTo view: `/view {}`\nTo approve: `/approve {}` or react with ✅",
+                        meta.id, meta.title, meta.id, meta.id
                     )).await;
                 }
                 Err(e) => {
                     let _ = msg.channel_id.say(&ctx.http, format!("❌ Failed: {}", e)).await;
                 }
+            }
+            return;
+        }
+
+        // --- /plan-auto <task> ---
+        if content.starts_with("/plan-auto ") {
+            let task = content.trim_start_matches("/plan-auto ").trim().to_string();
+            if task.is_empty() {
+                let _ = msg.channel_id.say(&ctx.http, "Usage: `/plan-auto <task description>`").await;
+                return;
+            }
+
+            let _ = msg.channel_id.say(&ctx.http, "🤖 Generating plan with Codex...").await;
+
+            // Create plan
+            let mut pm = remora.plan_manager.lock().await;
+            let meta = match pm.create_plan(&project.name, &channel_id, &task, &project.agent) {
+                Ok(m) => m,
+                Err(e) => {
+                    let _ = msg.channel_id.say(&ctx.http, format!("❌ Failed: {}", e)).await;
+                    return;
+                }
+            };
+
+            // Use the existing session to ask Codex to generate a plan
+            // We reuse the immediate-mode session for this
+            let node: Box<dyn Node> = Box::new(SshNode::new(project));
+            let agent: Box<dyn Agent> = create_agent(&project.agent);
+            let tmux_name = format!("remora-plan-{}", &meta.id[..8]);
+
+            let plan_prompt = format!(
+                "Create a detailed execution plan for the following task. \
+                 Output ONLY a markdown plan with sections: ## Overview, ## Steps, ## Files to modify, ## Tests. \
+                 Do NOT execute anything, just write the plan.\n\nTask: {}",
+                task
+            );
+
+            let result = agent.start(node.as_ref(), &tmux_name, &project.workdir).await;
+            if let Ok(()) = result {
+                let plan_content = agent.execute(node.as_ref(), &tmux_name, &plan_prompt).await.unwrap_or_else(|e| format!("Error: {}", e));
+                let _ = node.tmux_kill(&tmux_name).await;
+
+                // Save plan content to VPS
+                if let Err(e) = pm.save_plan_file(&meta, &plan_content, node.as_ref(), &project.workdir) {
+                    tracing::warn!("Failed to save plan file: {:?}", e);
+                }
+
+                let _ = msg.channel_id.say(&ctx.http, format!(
+                    "📋 Plan generated!\n**ID**: `{}`\n\n```\n{}\n```\n\nTo approve: `/approve {}` or react with ✅",
+                    meta.id,
+                    if plan_content.len() > 1500 { &plan_content[..1500] } else { &plan_content },
+                    meta.id
+                )).await;
+            } else {
+                let _ = msg.channel_id.say(&ctx.http, "❌ Failed to generate plan (agent not available)").await;
+            }
+            return;
+        }
+
+        // --- /view <id> ---
+        if content.starts_with("/view ") {
+            let plan_id = content.trim_start_matches("/view ").trim().to_string();
+            let pm = remora.plan_manager.lock().await;
+
+            match pm.get_plan(&plan_id) {
+                Some(meta) => {
+                    let status_icon = match meta.status.as_str() {
+                        "draft" => "📝",
+                        "approved" => "✅",
+                        "running" => "🟢",
+                        "completed" => "🎉",
+                        "failed" => "❌",
+                        _ => "❓",
+                    };
+                    let mut info = format!(
+                        "{} Plan `{}`\n**Title**: {}\n**Project**: {}\n**Agent**: {}\n**Status**: {}\n**Created**: {}",
+                        status_icon, meta.id, meta.title, meta.project, meta.agent, meta.status, meta.created_at
+                    );
+                    if let Some(ref job) = meta.job_id {
+                        info.push_str(&format!("\n**Job**: `{}`", job));
+                    }
+                    if let Some(ref branch) = meta.branch {
+                        info.push_str(&format!("\n**Branch**: `{}`", branch));
+                    }
+                    if let Some(ref hash) = meta.commit_hash {
+                        info.push_str(&format!("\n**Commit**: `{}`", hash));
+                    }
+
+                    // Try to read plan file from VPS
+                    if meta.status == "draft" || meta.status == "approved" {
+                        // Show the short description only
+                        info.push_str(&format!("\n\n**Description**: {}", meta.title));
+                    }
+
+                    let _ = msg.channel_id.say(&ctx.http, info).await;
+                }
+                None => {
+                    let _ = msg.channel_id.say(&ctx.http, format!("❌ Plan `{}` not found", plan_id)).await;
+                }
+            }
+            return;
+        }
+
+        // --- /approve <id> ---
+        if content.starts_with("/approve ") {
+            let plan_id = content.trim_start_matches("/approve ").trim().to_string();
+            let mut pm = remora.plan_manager.lock().await;
+
+            if !pm.approve_plan(&plan_id).unwrap_or(false) {
+                let _ = msg.channel_id.say(&ctx.http, format!("❌ Plan `{}` not found or already approved", plan_id)).await;
+                return;
+            }
+
+            let meta = pm.get_plan(&plan_id).cloned().unwrap();
+            let branch = scheduler_branch_name(&meta.title, &plan_id[..8]);
+
+            match remora.scheduler.enqueue(&meta.project, &meta.channel, &meta.title, &meta.agent, "normal", None) {
+                Ok(job) => {
+                    pm.mark_running(&plan_id, &job.id, &branch).ok();
+                    let _ = msg.channel_id.say(&ctx.http, format!(
+                        "✅ Plan `{}` approved!\n**Job**: `{}`\n**Branch**: `{}`\nThe plan will execute when a worker is available.",
+                        plan_id, job.id, branch
+                    )).await;
+                }
+                Err(e) => {
+                    let _ = msg.channel_id.say(&ctx.http, format!("❌ Enqueue failed: {}", e)).await;
+                }
+            }
+            return;
+        }
+
+        // --- /list-plans ---
+        if content == "/list-plans" {
+            let pm = remora.plan_manager.lock().await;
+            let plans = pm.list_plans(&channel_id);
+            if plans.is_empty() {
+                let _ = msg.channel_id.say(&ctx.http, "📭 No plans for this project.").await;
+                return;
+            }
+            let mut lines = vec![format!("📋 Plans for `{}` ({}):", project.name, plans.len())];
+            for p in plans {
+                let icon = match p.status.as_str() {
+                    "draft" => "📝",
+                    "approved" => "✅",
+                    "running" => "🟢",
+                    "completed" => "🎉",
+                    _ => "❌",
+                };
+                lines.push(format!("{} `{}` {} — {}", icon, &p.id[..8], p.title, p.status));
+            }
+            let _ = msg.channel_id.say(&ctx.http, lines.join("\n")).await;
+            return;
+        }
+
+        // --- /result <id> ---
+        if content.starts_with("/result ") {
+            let job_id = content.trim_start_matches("/result ").trim().to_string();
+            let jobs = remora.scheduler.list_jobs().unwrap_or_default();
+            if let Some(job) = jobs.iter().find(|j| j.id == job_id) {
+                if let Some(ref output) = job.output {
+                    let _ = msg.channel_id.say(&ctx.http, format_code_block(output)).await;
+                } else {
+                    let _ = msg.channel_id.say(&ctx.http, format!("Job `{}` has no output yet. Status: {}", job_id, job.status)).await;
+                }
+            } else {
+                let _ = msg.channel_id.say(&ctx.http, format!("❌ Job `{}` not found", job_id)).await;
             }
             return;
         }
@@ -323,11 +604,11 @@ async fn main() -> anyhow::Result<()> {
         config.worker_pool_limits().max_workers,
     );
 
-    // Initialize worker pool
+    // Worker pool
     let limits = config.worker_pool_limits();
     let worker_pool = Arc::new(WorkerPool::new(limits.max_workers, limits.codex_max, limits.claude_max));
 
-    // Initialize job queue (SQLite)
+    // Job queue (SQLite)
     let data_dir = dirs::data_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
         .join("remora");
@@ -336,14 +617,17 @@ async fn main() -> anyhow::Result<()> {
     let job_queue = Arc::new(JobQueue::open(&db_path)?);
     tracing::info!("Job queue at {:?}", db_path);
 
-    // Init scheduler
+    // Plan manager
+    let plan_manager = PlanManager::new(&data_dir);
+
+    // Scheduler
     let scheduler = Arc::new(Scheduler::new(
         job_queue.clone(),
         worker_pool.clone(),
         &config.project,
     ));
 
-    // Scheduler tick loop: run on main thread via interval, no cross-thread Arc issues
+    // Scheduler tick loop
     let sched = scheduler.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(10));
@@ -357,12 +641,16 @@ async fn main() -> anyhow::Result<()> {
 
     // Discord client
     let remora_data = RemoraData {
-        config,
         sessions: Mutex::new(HashMap::new()),
         scheduler: scheduler.clone(),
+        plan_manager: Mutex::new(plan_manager),
+        config,
     };
 
-    let intents = GatewayIntents::non_privileged() | GatewayIntents::MESSAGE_CONTENT;
+    let intents = GatewayIntents::non_privileged()
+        | GatewayIntents::MESSAGE_CONTENT
+        | GatewayIntents::GUILD_MESSAGE_REACTIONS;
+
     let mut client = Client::builder(&remora_data.config.discord.token, intents)
         .event_handler(RemoraHandler)
         .await?;
