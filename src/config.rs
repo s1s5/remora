@@ -23,6 +23,9 @@ pub struct ProjectConfig {
     /// 使用するエージェント (codex / claude / opencode)
     #[serde(default = "default_agent")]
     pub agent: String,
+    /// エージェント起動オプション（例: codex: "--yolo --model gpt-4", claude: "--model claude-sonnet-4-6"）
+    #[serde(default)]
+    pub agent_opts: String,
     /// マージ先ブランチ (デフォルトmain)
     #[serde(default = "default_branch")]
     pub main_branch: String,

@@ -196,7 +196,7 @@ pub async fn run_cli(config_path: &str, project_name: Option<&str>) -> anyhow::R
                 task
             );
 
-            match agent.start(node.as_ref(), &tmux, &project.workdir).await {
+            match agent.start(node.as_ref(), &tmux, &project.workdir, &project.agent_opts).await {
                 Ok(()) => {
                     let plan = agent.execute(node.as_ref(), &tmux, &plan_prompt).await.unwrap_or_else(|e| format!("Error: {}", e));
                     let _ = node.tmux_kill(&tmux).await;
@@ -476,6 +476,7 @@ pub async fn run_cli(config_path: &str, project_name: Option<&str>) -> anyhow::R
                         session.node.as_ref(),
                         &session.tmux_name,
                         &session.project.workdir,
+                        &project.agent_opts,
                     )
                     .await
                 {

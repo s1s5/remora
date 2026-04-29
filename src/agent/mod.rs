@@ -18,12 +18,12 @@ pub trait OutputStream: Send + Unpin {
 pub trait Agent: Send + Sync {
     fn name(&self) -> &str;
 
-    async fn start(&self, node: &dyn Node, session: &str, workdir: &str) -> Result<()>;
+    async fn start(&self, node: &dyn Node, session: &str, workdir: &str, opts: &str) -> Result<()>;
 
     async fn execute(&self, node: &dyn Node, session: &str, prompt: &str) -> Result<String>;
 
-    async fn reset(&self, node: &dyn Node, session: &str, workdir: &str) -> Result<()> {
+    async fn reset(&self, node: &dyn Node, session: &str, workdir: &str, opts: &str) -> Result<()> {
         let _ = node.tmux_kill(session).await;
-        self.start(node, session, workdir).await
+        self.start(node, session, workdir, opts).await
     }
 }

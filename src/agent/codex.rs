@@ -36,8 +36,9 @@ impl Agent for CodexAgent {
         "codex"
     }
 
-    async fn start(&self, node: &dyn Node, session: &str, workdir: &str) -> Result<()> {
-        let init_cmd = format!("cd {} && codex", workdir);
+    async fn start(&self, node: &dyn Node, session: &str, workdir: &str, opts: &str) -> Result<()> {
+        let opts = if opts.is_empty() { String::new() } else { format!(" {}", opts) };
+        let init_cmd = format!("cd {} && codex{}", workdir, opts);
         node.tmux_create(session, &init_cmd)
             .await
             .context("Codexのtmuxセッション起動に失敗")?;

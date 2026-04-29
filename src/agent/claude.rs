@@ -36,9 +36,10 @@ impl Agent for ClaudeAgent {
         "claude"
     }
 
-    async fn start(&self, node: &dyn Node, session: &str, workdir: &str) -> Result<()> {
+    async fn start(&self, node: &dyn Node, session: &str, workdir: &str, opts: &str) -> Result<()> {
+        let opts_part = if opts.is_empty() { String::new() } else { format!(" {}", opts) };
         let init_cmd =
-            format!("cd {} && claude --permission-mode bypassPermissions --print", workdir);
+            format!("cd {} && claude --permission-mode bypassPermissions --print{}", workdir, opts_part);
         node.tmux_create(session, &init_cmd).await?;
 
         for _ in 0..30 {

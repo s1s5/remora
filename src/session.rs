@@ -11,6 +11,8 @@ pub struct Session {
     pub node: Box<dyn Node>,
     /// エージェント名
     pub agent_name: String,
+    /// エージェント起動オプション
+    pub agent_opts: String,
     /// アクティブかどうか
     pub active: bool,
 }
@@ -22,11 +24,13 @@ impl Session {
         node: Box<dyn Node>,
         agent_name: String,
     ) -> Self {
+        let agent_opts = project.agent_opts.clone();
         Self {
             tmux_name,
             project,
             node,
             agent_name,
+            agent_opts,
             active: false,
         }
     }

@@ -252,7 +252,7 @@ impl EventHandler for RemoraHandler {
                 drop(sessions);
                 let node: Box<dyn Node> = Box::new(SshNode::new(project));
                 let agent: Box<dyn Agent> = create_agent(&project.agent);
-                match agent.reset(node.as_ref(), &format!("remora-{}", project.name), &project.workdir).await {
+                match agent.reset(node.as_ref(), &format!("remora-{}", project.name), &project.workdir, &project.agent_opts).await {
                     Ok(()) => { let _ = msg.channel_id.say(&ctx.http, "✅ Session reset").await; }
                     Err(e) => { let _ = msg.channel_id.say(&ctx.http, format!("❌ Reset failed: {}", e)).await; }
                 }
@@ -316,7 +316,7 @@ impl EventHandler for RemoraHandler {
                 task
             );
 
-            let result = agent.start(node.as_ref(), &tmux_name, &project.workdir).await;
+            let result = agent.start(node.as_ref(), &tmux_name, &project.workdir, &project.agent_opts).await;
             if let Ok(()) = result {
                 let plan_content = agent.execute(node.as_ref(), &tmux_name, &plan_prompt).await.unwrap_or_else(|e| format!("Error: {}", e));
                 let _ = node.tmux_kill(&tmux_name).await;
@@ -571,7 +571,7 @@ impl EventHandler for RemoraHandler {
             let has_session = session.node.tmux_has_session(&session.tmux_name).await.unwrap_or(false);
             if !has_session {
                 let agent: Box<dyn Agent> = create_agent(&session.agent_name);
-                if let Err(e) = agent.start(session.node.as_ref(), &session.tmux_name, &session.project.workdir).await {
+                if let Err(e) = agent.start(session.node.as_ref(), &session.tmux_name, &session.project.workdir, &session.agent_opts).await {
                     let _ = msg.channel_id.say(&ctx.http, format!("❌ Agent start failed: {}", e)).await;
                     return;
                 }

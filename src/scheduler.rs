@@ -79,6 +79,7 @@ impl Scheduler {
         let agent_name = job.agent.clone();
         let tmux_name = worker.tmux_session.clone();
         let workdir = project.workdir.clone();
+        let agent_opts = project.agent_opts.clone();
         let project_cfg = project;
 
         tokio::spawn(async move {
@@ -94,7 +95,7 @@ impl Scheduler {
             };
 
             // Start agent (tmux session)
-            if let Err(e) = agent.start(node.as_ref(), &tmux_name, &workdir).await {
+            if let Err(e) = agent.start(node.as_ref(), &tmux_name, &workdir, &agent_opts).await {
                 let err = format!("Worker start failed: {}", e);
                 tracing::error!("{}", err);
                 let _ = jq.update_status(&job_id, "failed", None, Some(&err));
