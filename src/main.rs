@@ -1,4 +1,5 @@
 mod agent;
+mod cli;
 mod config;
 mod git;
 mod job_queue;
@@ -587,6 +588,20 @@ impl EventHandler for RemoraHandler {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // CLIモードチェック: 環境変数 REMORA_CLI=true または第一引数が --cli
+    let args: Vec<String> = std::env::args().collect();
+    let cli_mode = std::env::var("REMORA_CLI").unwrap_or_default() == "true"
+        || args.iter().any(|a| a == "--cli");
+
+    if cli_mode {
+        let config_path = std::env::var("REMORA_CONFIG").unwrap_or_else(|_| "config.toml".to_string());
+        let project_name = if args.len() > 1 && !args[1].starts_with("--") {
+            Some(args[1].as_str())
+        } else {
+            None
+        };
+        return cli::run_cli(&config_path, project_name).await;
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
